@@ -88,6 +88,17 @@ Instead of editing files on disk, you can drag a zip or loose files onto the das
 
 The upload endpoints have no authentication. Like the rest of the dashboard they are meant for the LAN only, so don't route the dashboard port through the Cloudflare tunnel.
 
+## Building sites from Penpot
+
+Two pieces in this repo turn a Penpot board into a site you can drop onto the dashboard:
+
+- **`skills/penpot-to-site/`**: a Claude skill that uses the Penpot MCP to read a board and write semantic, JavaScript-free HTML plus `assets/css/site.css`, with CSS variables from the design's tokens, and packages them as a *pages zip*. Add it to claude.ai by zipping the `penpot-to-site` folder and uploading it as a skill (Settings → Capabilities → Skills).
+- **`penpot-plugin/`**: the *Site Image Export* Penpot plugin. With a board selected it exports every image layer as WebP (and PNG fallbacks) at the same widths as **Optimize Images** (`name.webp`, `name-800.webp`, `name-1200.webp`, files named from layer names) and downloads an *images zip*.
+
+Drop both zips onto the site's **Edit** panel, in either order. See [Deploying a site from a zip](#deploying-a-site-from-a-zip) for how each is recognized: the pages zip replaces the pages and keeps existing images, the images zip is added.
+
+**Installing the plugin.** Penpot plugins are static files you host and install by URL, so no separate repo is needed. The workflow `.github/workflows/penpot-plugin.yml` publishes `penpot-plugin/` to GitHub Pages (one-time: repo *Settings → Pages → Source: GitHub Actions*). Then in Penpot open the Plugin Manager (<kbd>Ctrl/⌘</kbd>+<kbd>Alt</kbd>+<kbd>P</kbd>) and install `https://<owner>.github.io/<repo>/manifest.json`. GitHub Pages already sends the CORS header Penpot needs. Any other static host works if it serves the folder over HTTP(S) with `Access-Control-Allow-Origin: *`.
+
 ## Contact form
 
 The site-manager exposes a `POST /api/contact` endpoint that accepts a JSON form submission from a site visitor and sends an email to the site owner via Mailgun. The Caddyfile template automatically reverse-proxies `/api/contact` to the site-manager and injects an `X-Site-Name` header so the handler knows which site the submission came from.
@@ -211,6 +222,8 @@ go test ./...
 |---|---|
 | `main.go` | Application bootstrap, config loading, and reconcile loop. |
 | `state.go` | Thread-safe in-memory site registry (all persistent state lives in per-site `site.json`). |
+| `penpot-plugin/` | Penpot plugin (static files) that exports a board's images as an optimized zip. `node penpot-plugin/zip.test.js` tests its zip writer. |
+| `skills/penpot-to-site/` | Claude skill that turns a Penpot board into a pages zip. |
 | `watcher.go` | Site folder discovery and filesystem watcher (fsnotify). |
 | `caddy.go` | Caddyfile template rendering and Caddy admin API reload. |
 | `cloudflare.go` | Cloudflare DNS record and Tunnel ingress reconciliation. |

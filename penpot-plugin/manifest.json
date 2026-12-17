@@ -1,0 +1,8 @@
+{
+  "name": "Site Image Export",
+  "description": "Export a board's images as an optimized WebP/PNG zip (srcset sizes) for website-manager.",
+  "version": 2,
+  "code": "plugin.js",
+  "icon": "icon.png",
+  "permissions": ["content:read"]
+}

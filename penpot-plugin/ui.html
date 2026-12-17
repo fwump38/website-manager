@@ -1,0 +1,135 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Site image export</title>
+<style>
+  :root { color-scheme: light dark; --bg:#fff; --fg:#1f2937; --muted:#6b7280; --line:#e5e7eb; --accent:#7c3aed; --warn:#b45309; --err:#dc2626; }
+  @media (prefers-color-scheme: dark) { :root { --bg:#18181a; --fg:#e5e7eb; --muted:#9ca3af; --line:#2f3033; --warn:#fbbf24; } }
+  * { box-sizing: border-box; }
+  body { margin: 0; padding: 14px; font: 13px/1.45 system-ui, sans-serif; background: var(--bg); color: var(--fg); }
+  h1 { font-size: 14px; margin: 0 0 4px; }
+  p { margin: 0 0 10px; color: var(--muted); }
+  .row { display: flex; gap: 10px; align-items: center; margin: 8px 0; }
+  .row label { flex: 0 0 110px; color: var(--muted); }
+  input[type=text], select { flex: 1; padding: 5px 7px; border: 1px solid var(--line); border-radius: 6px; background: transparent; color: inherit; }
+  button { padding: 8px 12px; border: 0; border-radius: 6px; background: var(--accent); color: #fff; font-weight: 600; cursor: pointer; }
+  button.secondary { background: transparent; color: var(--fg); border: 1px solid var(--line); font-weight: 500; padding: 3px 8px; }
+  button:disabled { opacity: .5; cursor: default; }
+  ul { list-style: none; margin: 8px 0; padding: 0; border: 1px solid var(--line); border-radius: 8px; max-height: 190px; overflow: auto; }
+  li { padding: 6px 9px; border-bottom: 1px solid var(--line); display: flex; justify-content: space-between; gap: 8px; }
+  li:last-child { border-bottom: 0; }
+  li small { color: var(--muted); }
+  .warn { color: var(--warn); }
+  .err { color: var(--err); white-space: pre-wrap; }
+  progress { width: 100%; }
+  pre { background: rgba(127,127,127,.12); padding: 8px; border-radius: 6px; overflow: auto; font-size: 11px; margin: 4px 0 8px; }
+  details { margin: 6px 0; }
+  summary { cursor: pointer; }
+  #result[hidden], #progressWrap[hidden] { display: none; }
+</style>
+</head>
+<body>
+  <h1>Site image export</h1>
+  <p>Select a board (or any layers). Every visible shape with an image fill inside it is exported, named after its layer.</p>
+
+  <div id="selection" class="row"><label>Selection</label><span id="selText" style="flex:1">–</span></div>
+  <ul id="list"></ul>
+  <div id="notes"></div>
+
+  <div class="row"><label for="sizes">Widths (px)</label><input type="text" id="sizes" value="800, 1200" spellcheck="false" /></div>
+  <div class="row"><label for="scale">Full-size scale</label>
+    <select id="scale"><option value="1">1× (design size)</option><option value="2">2× (retina)</option></select></div>
+  <div class="row"><label></label><span style="flex:1"><label style="flex:none"><input type="checkbox" id="png" checked /> Also include PNG fallbacks</label></span></div>
+
+  <button id="go" disabled>Export zip</button>
+  <button id="rescan" class="secondary" type="button">Rescan</button>
+
+  <div id="progressWrap" hidden class="row"><progress id="bar" value="0" max="1"></progress><span id="barText"></span></div>
+  <p id="error" class="err"></p>
+
+  <div id="result" hidden>
+    <p id="resultText"></p>
+    <a id="saveLink" style="display:none">Download didn't start? Click to save the zip.</a>
+    <details><summary>&lt;picture&gt; snippets</summary><div id="snippets"></div></details>
+    <p>Next: drag the zip onto the site's <strong>Edit</strong> panel in website-manager. It is detected as an images-only zip and added to the site; the pages zip can be dropped before or after.</p>
+  </div>
+
+<script src="zip.js"></script>
+<script>
+  const $ = (id) => document.getElementById(id);
+  let images = [];
+  let files = [];
+  let busy = false;
+
+  function post(msg) { parent.postMessage(msg, '*'); }
+  function esc(s) { return String(s).replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c])); }
+
+  function parseSizes() {
+    return $('sizes').value.split(/[\s,]+/).map(Number).filter((n) => Number.isInteger(n) && n > 0 && n <= 8000);
+  }
+
+  function render() {
+    $('list').innerHTML = images.length
+      ? images.map((i) => `<li><span>${esc(i.layer)} <small>→ assets/images/${esc(i.base)}.webp</small></span><small>${i.width}×${i.height}</small></li>`).join('')
+      : '<li><small>No image layers found in the selection.</small></li>';
+    const generic = images.filter((i) => i.generic);
+    $('notes').innerHTML = generic.length
+      ? `<p class="warn">${generic.length} layer${generic.length === 1 ? ' has' : 's have'} a default name (${generic.slice(0, 3).map((i) => esc(i.layer)).join(', ')}…). Rename them to something meaningful (e.g. “hero-photo”) so filenames are semantic.</p>`
+      : '';
+    $('go').disabled = busy || images.length === 0;
+  }
+
+  window.addEventListener('message', (e) => {
+    if (e.source !== window.parent) return;
+    const m = e.data;
+    if (!m || typeof m !== 'object') return;
+    if (m.type === 'scan') {
+      images = m.images;
+      $('selText').textContent = m.selection.length ? m.selection.join(', ') : 'nothing selected';
+      render();
+    } else if (m.type === 'file') {
+      files.push({ path: m.path, bytes: new Uint8Array(m.bytes) });
+    } else if (m.type === 'progress') {
+      $('bar').max = m.total; $('bar').value = m.done;
+      $('barText').textContent = `${m.done}/${m.total} ${m.name}`;
+    } else if (m.type === 'done') {
+      finish(m.results);
+    } else if (m.type === 'error') {
+      busy = false; $('go').disabled = false; $('progressWrap').hidden = true;
+      $('error').textContent = 'Export failed: ' + m.message;
+    }
+  });
+
+  function finish(results) {
+    busy = false;
+    $('progressWrap').hidden = true;
+    const zip = makeZip(files);
+    const blob = new Blob([zip], { type: 'application/zip' });
+    const url = URL.createObjectURL(blob);
+    const a = $('saveLink');
+    a.href = url; a.download = 'site-images.zip';
+    a.click();               // try to start the download straight away
+    a.style.display = '';    // keep a visible fallback in case the click is blocked
+    const mb = (zip.length / 1024 / 1024).toFixed(2);
+    $('resultText').textContent = `${results.length} image${results.length === 1 ? '' : 's'}, ${files.length} files, ${mb} MB.`;
+    $('snippets').innerHTML = results.map((r) => `<strong>${esc(r.base)}</strong> (${r.width}×${r.height})<pre>${esc(r.html)}</pre>`).join('');
+    $('result').hidden = false;
+    $('go').disabled = images.length === 0;
+  }
+
+  $('go').addEventListener('click', () => {
+    const sizes = parseSizes();
+    if (!sizes.length) { $('error').textContent = 'Enter at least one width, e.g. 800, 1200.'; return; }
+    $('error').textContent = '';
+    $('result').hidden = true;
+    files = []; busy = true; $('go').disabled = true;
+    $('progressWrap').hidden = false; $('bar').value = 0; $('barText').textContent = '';
+    post({ type: 'export', images, sizes, scale: Number($('scale').value), png: $('png').checked });
+  });
+  $('rescan').addEventListener('click', () => post({ type: 'scan' }));
+  post({ type: 'ready' });
+</script>
+</body>
+</html>
