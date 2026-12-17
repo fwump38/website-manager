@@ -173,6 +173,10 @@ func handleSitePatch(state *State, sitesDir string, fileUID, fileGID int, reconc
 		return
 	}
 
+	// Drop the previous-version backup too, so a re-created site of the same
+	// name can't be "restored" into someone else's content.
+	_ = os.RemoveAll(filepath.Join(safeBase, backupDirName, decodedName))
+
 	sendReconcile(reconcileCh)
 	sendReconcile(cfReconcileCh)
 	w.WriteHeader(http.StatusNoContent)
