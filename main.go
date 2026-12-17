@@ -146,6 +146,10 @@ func main() {
 		case http.MethodPost:
 			if strings.HasSuffix(r.URL.Path, "/optimize-images") {
 				handleOptimizeImages(state, cfg.SitesDir, cfg.FileUID, cfg.FileGID, logger, w, r)
+			} else if strings.HasSuffix(r.URL.Path, "/upload") {
+				handleUploadSite(state, cfg.SitesDir, cfg.FileUID, cfg.FileGID, reconcileCh, logger, w, r)
+			} else if strings.HasSuffix(r.URL.Path, "/restore") {
+				handleRestoreSite(state, cfg.SitesDir, cfg.FileUID, cfg.FileGID, reconcileCh, logger, w, r)
 			} else {
 				http.Error(w, "not found", http.StatusNotFound)
 			}

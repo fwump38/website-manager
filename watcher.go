@@ -3,6 +3,7 @@ package main
 import (
 	"log"
 	"os"
+	"strings"
 	"time"
 
 	"github.com/fsnotify/fsnotify"
@@ -105,6 +106,10 @@ func syncDirectoryState(dir string, state *State) error {
 			continue
 		}
 		site := entry.Name()
+		// Dot-directories hold upload staging and the previous-version backup.
+		if strings.HasPrefix(site, ".") {
+			continue
+		}
 		if !isSafeSiteName(site) {
 			log.Printf("watcher: skipping directory %q — name contains characters unsafe for Caddyfile generation", site)
 			continue

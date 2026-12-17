@@ -1,6 +1,8 @@
 package main
 
 import (
+	"os"
+	"path/filepath"
 	"sort"
 	"sync"
 )
@@ -28,6 +30,7 @@ type SiteView struct {
 	ContactTo      string `json:"contact_to,omitempty"`
 	ServeAtWWW     bool   `json:"serve_at_www"`
 	ServeAtApex    bool   `json:"serve_at_apex"`
+	HasPrevious    bool   `json:"has_previous,omitempty"`
 }
 
 // NewState returns an empty State rooted at sitesDir.
@@ -124,7 +127,14 @@ func (s *State) AllSites() []SiteView {
 			ContactTo:      cfg.ContactTo,
 			ServeAtWWW:     cfg.ServeAtWWW,
 			ServeAtApex:    cfg.ServeAtApex,
+			HasPrevious:    s.hasPrevious(name),
 		})
 	}
 	return out
+}
+
+// hasPrevious reports whether a previous-version backup exists for site.
+func (s *State) hasPrevious(site string) bool {
+	fi, err := os.Stat(filepath.Join(s.sitesDir, backupDirName, site))
+	return err == nil && fi.IsDir()
 }
