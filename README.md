@@ -71,11 +71,13 @@ File ownership is set using the configured `PUID`/`PGID` values (default `99`/`1
 
 ## Deploying a site from a zip
 
-Instead of editing files on disk, you can upload a zip from the dashboard (the site's **Edit** panel, or the **Create New Site** dialog) or with `POST /api/sites/:name/upload` (multipart, field `file`; add `?optimize=1` to run image optimization afterwards).
+Instead of editing files on disk, you can drag a zip or loose files onto the dashboard (the site's **Edit** panel, or the **Create New Site** dialog), or call `POST /api/sites/:name/upload` (multipart, field `file`).
 
-- The zip **replaces** the site's files (it is not merged). `index.html` must be at the top level; a single wrapping folder (e.g. `mysite/index.html`) is stripped automatically.
-- `site.json` is always preserved, so the enabled flag, DNS state and aliases are unaffected. A `site.json` inside the zip is ignored.
-- Symlinks, entries that escape the folder (`../`, absolute paths) and OS metadata (`__MACOSX`, `.DS_Store`) are rejected or skipped. Limits: 200 MB zip, 500 MB extracted, 100 MB per file, 10,000 entries.
+- **A zip replaces** the site's files (not a merge). `index.html` must be at the top level; a single wrapping folder (e.g. `mysite/index.html`) is stripped automatically. Tick *Add to existing files* (or pass `?mode=merge`) to lay the zip over the current site instead, which is how you add an images zip to a site whose HTML is already deployed.
+- **Loose files** (e.g. images) are always added to the site, into `assets/images/` by default (`?dir=` overrides; an empty `dir` means the site root). Nothing else is touched.
+- `?optimize=1` runs image optimization afterwards.
+- `site.json` is always preserved, so the enabled flag, DNS state and aliases are unaffected. A `site.json` inside an upload is ignored.
+- Symlinks, entries that escape the folder (`../`, absolute paths) and OS metadata (`__MACOSX`, `.DS_Store`) are rejected or skipped. Limits: 200 MB upload, 500 MB extracted, 100 MB per file, 10,000 entries.
 - The previous version is kept as a single backup at `<SITES_DIR>/.previous/<site>/` (outside the served folder). **Restore previous version** (`POST /api/sites/:name/restore`) swaps it back; the version being replaced becomes the new backup, so a restore can be undone. Directories starting with `.` in `SITES_DIR` are not treated as sites.
 
 The upload endpoints have no authentication. Like the rest of the dashboard they are meant for the LAN only, so don't route the dashboard port through the Cloudflare tunnel.
@@ -174,7 +176,7 @@ The dashboard is backed by a small REST API:
 | `GET` | `/api/sites` | List all discovered sites and their state. |
 | `POST` | `/api/sites` | Create a new site from a template. Body: `{"subdomain":"blog","domain":"example.com","template":"static-html"}` |
 | `PATCH` | `/api/sites/:name` | Update a site's settings (enabled state, contact form config, alias serving). Body: `{"enabled":true,"contact_enabled":true,"contact_to":"you@example.com","serve_at_www":false,"serve_at_apex":false}` |
-| `POST` | `/api/sites/:name/upload` | Replace a site's files with an uploaded zip (multipart field `file`, optional `?optimize=1`). See [Deploying a site from a zip](#deploying-a-site-from-a-zip). |
+| `POST` | `/api/sites/:name/upload` | Replace a site's files with an uploaded zip, or add loose files / merge a zip (`?mode=merge`, `?dir=`, `?optimize=1`). See [Deploying a site from a zip](#deploying-a-site-from-a-zip). |
 | `POST` | `/api/sites/:name/restore` | Swap the previous version back in. |
 | `DELETE` | `/api/sites/:name` | Delete a site and permanently remove its folder. If the site is currently enabled it is disabled first. |
 | `GET` | `/api/domains` | List domains available from the configured zone map. |

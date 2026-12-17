@@ -13,6 +13,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"testing"
 )
@@ -53,7 +54,7 @@ func extractBytes(t *testing.T, data []byte, lim zipLimits) (string, *extractSta
 		t.Fatal(err)
 	}
 	dest := t.TempDir()
-	stats, err := extractZip(zr, dest, lim)
+	stats, err := extractZip(zr, dest, lim, replaceOpts)
 	return dest, stats, err
 }
 
@@ -148,7 +149,7 @@ func TestExtractLimits(t *testing.T) {
 		lim.MaxFileBytes = 100
 		// Go's reader may itself reject the mismatch (400); otherwise our byte
 		// counter does (413). Either way it must not extract.
-		_, err := extractZip(zr, t.TempDir(), lim)
+		_, err := extractZip(zr, t.TempDir(), lim, replaceOpts)
 		var ue *uploadError
 		if !errors.As(err, &ue) {
 			t.Fatalf("want rejection, got %v", err)
@@ -465,5 +466,129 @@ func TestWatcherIgnoresDotDirectories(t *testing.T) {
 	}
 	if got := state.AllSiteNames(); len(got) != 1 || got[0] != "example.com" {
 		t.Fatalf("sites = %v, want only example.com", got)
+	}
+}
+
+// ── merge / loose files ────────────────────────────────────────────────────
+
+func (e *uploadEnv) uploadParts(t *testing.T, site, query string, parts map[string][]byte) *httptest.ResponseRecorder {
+	t.Helper()
+	var body bytes.Buffer
+	mw := multipart.NewWriter(&body)
+	names := make([]string, 0, len(parts))
+	for n := range parts {
+		names = append(names, n)
+	}
+	sort.Strings(names)
+	for _, n := range names {
+		fw, _ := mw.CreateFormFile("file", n)
+		_, _ = fw.Write(parts[n])
+	}
+	_ = mw.Close()
+	req := httptest.NewRequest(http.MethodPost, "/api/sites/"+site+"/upload"+query, &body)
+	req.Header.Set("Content-Type", mw.FormDataContentType())
+	rec := httptest.NewRecorder()
+	handleUploadSite(e.state, e.sitesDir, 0, 0, e.reconcle, e.logger, rec, req)
+	return rec
+}
+
+func TestLooseFilesMergeIntoAssetsImages(t *testing.T) {
+	const site = "example.com"
+	env := newUploadEnv(t, site)
+	before := readFile(t, filepath.Join(env.sitesDir, site, "site.json"))
+
+	rec := env.uploadParts(t, site, "", map[string][]byte{"hero.webp": []byte("img1"), "logo.png": []byte("img2")})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status %d: %s", rec.Code, rec.Body)
+	}
+	siteDir := filepath.Join(env.sitesDir, site)
+	if got := readFile(t, filepath.Join(siteDir, "assets/images/hero.webp")); got != "img1" {
+		t.Fatalf("hero.webp = %q", got)
+	}
+	if got := readFile(t, filepath.Join(siteDir, "index.html")); got != "old" {
+		t.Fatalf("existing index.html must survive a merge, got %q", got)
+	}
+	if got := readFile(t, filepath.Join(siteDir, "site.json")); got != before {
+		t.Fatal("site.json changed")
+	}
+	if got := readFile(t, filepath.Join(env.sitesDir, backupDirName, site, "index.html")); got != "old" {
+		t.Fatal("merge should keep a backup")
+	}
+}
+
+func TestLooseFilesCustomDirAndRoot(t *testing.T) {
+	const site = "example.com"
+	env := newUploadEnv(t, site)
+	if rec := env.uploadParts(t, site, "?dir=assets/fonts", map[string][]byte{"a.woff2": []byte("f")}); rec.Code != http.StatusOK {
+		t.Fatalf("status %d: %s", rec.Code, rec.Body)
+	}
+	if rec := env.uploadParts(t, site, "?dir=", map[string][]byte{"about.html": []byte("x")}); rec.Code != http.StatusOK {
+		t.Fatalf("status %d: %s", rec.Code, rec.Body)
+	}
+	siteDir := filepath.Join(env.sitesDir, site)
+	readFile(t, filepath.Join(siteDir, "assets/fonts/a.woff2"))
+	readFile(t, filepath.Join(siteDir, "about.html"))
+	if rec := env.uploadParts(t, site, "?dir=../..", map[string][]byte{"x.png": []byte("x")}); rec.Code != http.StatusBadRequest {
+		t.Fatalf("traversal dir: status %d", rec.Code)
+	}
+}
+
+func TestLooseFilesCannotOverwriteSiteJSONOrMixWithZip(t *testing.T) {
+	const site = "example.com"
+	env := newUploadEnv(t, site)
+	before := readFile(t, filepath.Join(env.sitesDir, site, "site.json"))
+	if rec := env.uploadParts(t, site, "?dir=", map[string][]byte{"site.json": []byte(`{"enabled":false}`)}); rec.Code != http.StatusOK {
+		t.Fatalf("status %d: %s", rec.Code, rec.Body)
+	}
+	if got := readFile(t, filepath.Join(env.sitesDir, site, "site.json")); got != before {
+		t.Fatal("loose site.json must not replace config")
+	}
+	z := buildZip(t, zentry{name: "index.html", body: "x"})
+	if rec := env.uploadParts(t, site, "", map[string][]byte{"a.zip": z, "b.png": []byte("x")}); rec.Code != http.StatusBadRequest {
+		t.Fatalf("zip+loose: status %d", rec.Code)
+	}
+	if l := env.leftovers(t); len(l) != 0 {
+		t.Fatalf("staging leftovers: %v", l)
+	}
+}
+
+func TestZipMergeKeepsExistingFilesAndOverwrites(t *testing.T) {
+	const site = "example.com"
+	env := newUploadEnv(t, site)
+	_ = os.MkdirAll(filepath.Join(env.sitesDir, site, "assets/images"), 0o755)
+	_ = os.WriteFile(filepath.Join(env.sitesDir, site, "assets/images/keep.webp"), []byte("keep"), 0o644)
+
+	// No index.html in the zip is fine in merge mode.
+	z := buildZip(t, zentry{name: "index.html", body: "new"}, zentry{name: "about.html", body: "about"})
+	rec := env.uploadParts(t, site, "?mode=merge", map[string][]byte{"s.zip": z})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status %d: %s", rec.Code, rec.Body)
+	}
+	siteDir := filepath.Join(env.sitesDir, site)
+	if got := readFile(t, filepath.Join(siteDir, "assets/images/keep.webp")); got != "keep" {
+		t.Fatal("existing image was lost")
+	}
+	if got := readFile(t, filepath.Join(siteDir, "index.html")); got != "new" {
+		t.Fatalf("index.html = %q, want overwritten", got)
+	}
+	z2 := buildZip(t, zentry{name: "extra.css", body: "x"})
+	if rec := env.uploadParts(t, site, "?mode=merge", map[string][]byte{"s.zip": z2}); rec.Code != http.StatusOK {
+		t.Fatalf("merge without index: %d %s", rec.Code, rec.Body)
+	}
+	// Replace mode still wipes and requires index.html.
+	if rec := env.uploadParts(t, site, "", map[string][]byte{"s.zip": z2}); rec.Code != http.StatusBadRequest {
+		t.Fatalf("replace without index: %d", rec.Code)
+	}
+	// A file where a folder exists is a clean 400, not a 500.
+	z3 := buildZip(t, zentry{name: "assets", body: "oops"})
+	if rec := env.uploadParts(t, site, "?mode=merge", map[string][]byte{"s.zip": z3}); rec.Code != http.StatusBadRequest {
+		t.Fatalf("file-over-folder: %d %s", rec.Code, rec.Body)
+	}
+}
+
+func TestUploadBadMode(t *testing.T) {
+	env := newUploadEnv(t, "example.com")
+	if rec := env.uploadParts(t, "example.com", "?mode=bogus", map[string][]byte{"a.png": []byte("x")}); rec.Code != http.StatusBadRequest {
+		t.Fatalf("status %d", rec.Code)
 	}
 }

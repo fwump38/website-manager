@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -285,82 +286,76 @@ func handleCreateSite(state *State, sitesDir string, cfClient *CloudflareClient,
 		return
 	}
 
-	// Validate domain.
-	if payload.Domain == "" {
-		jsonError(w, "domain is required", http.StatusBadRequest)
+	view, err := createSite(state, sitesDir, cfClient.AvailableDomains(), payload, fileUID, fileGID, logger)
+	if err != nil {
+		writeUploadError(logger, w, "create site", err)
 		return
 	}
-	validDomains := cfClient.AvailableDomains()
+	sendReconcile(reconcileCh)
+
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusCreated)
+	_ = json.NewEncoder(w).Encode(view)
+}
+
+// createSite validates req and creates a new site folder from a template.
+// Errors are *uploadError values carrying an HTTP status and a client-safe
+// message. The caller is responsible for triggering reconcile.
+func createSite(state *State, sitesDir string, validDomains []string, req createSiteRequest, fileUID, fileGID int, logger *log.Logger) (SiteView, error) {
+	bad := func(msg string) (SiteView, error) {
+		return SiteView{}, &uploadError{Status: http.StatusBadRequest, Msg: msg}
+	}
+	if req.Domain == "" {
+		return bad("domain is required")
+	}
 	domainValid := false
 	for _, d := range validDomains {
-		if d == payload.Domain {
+		if d == req.Domain {
 			domainValid = true
 			break
 		}
 	}
 	if !domainValid {
-		jsonError(w, "domain is not in the configured zone map", http.StatusBadRequest)
-		return
+		return bad("domain is not in the configured zone map")
 	}
-
-	// Validate template.
-	if payload.Template == "" {
-		jsonError(w, "template is required", http.StatusBadRequest)
-		return
+	if req.Template == "" {
+		return bad("template is required")
 	}
-
 	templateValid := false
 	for _, t := range availableTemplates {
-		if t == payload.Template {
+		if t == req.Template {
 			templateValid = true
 			break
 		}
 	}
 	if !templateValid {
-		jsonError(w, "unknown template", http.StatusBadRequest)
-		return
+		return bad("unknown template")
 	}
 
 	// Normalise and validate subdomain.
-	subdomain := strings.ToLower(strings.TrimSpace(payload.Subdomain))
+	subdomain := strings.ToLower(strings.TrimSpace(req.Subdomain))
 	if subdomain != "" && !subdomainRe.MatchString(subdomain) {
-		jsonError(w, "invalid subdomain: use lowercase letters, numbers, and hyphens only (no leading/trailing hyphens)", http.StatusBadRequest)
-		return
+		return bad("invalid subdomain: use lowercase letters, numbers, and hyphens only (no leading/trailing hyphens)")
 	}
 
 	// Build the site name (e.g. "blog.example.com" or "example.com").
-	siteName := payload.Domain
+	siteName := req.Domain
 	if subdomain != "" {
-		siteName = subdomain + "." + payload.Domain
+		siteName = subdomain + "." + req.Domain
 	}
-
-	// Check for duplicates.
 	for _, existing := range state.AllSiteNames() {
 		if existing == siteName {
-			jsonError(w, "site already exists", http.StatusBadRequest)
-			return
+			return bad("site already exists")
 		}
 	}
 
-	// Create the site folder from the template.
-	if err := createSiteFromTemplate(sitesDir, siteName, payload.Template, fileUID, fileGID, logger); err != nil {
+	if err := createSiteFromTemplate(sitesDir, siteName, req.Template, fileUID, fileGID, logger); err != nil {
 		logger.Printf("failed to create site %q from template: %v", siteName, err)
-		jsonError(w, "failed to create site folder", http.StatusInternalServerError)
-		return
+		return SiteView{}, errors.New("failed to create site folder")
 	}
-
-	// Register the site in state immediately (watcher will no-op on the
-	// existing directory when it fires shortly after).
+	// Register immediately (the watcher will no-op when it fires shortly after).
 	state.AddSite(siteName)
-	sendReconcile(reconcileCh)
-
-	view := SiteView{
-		Name:    siteName,
-		Enabled: false,
-	}
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(http.StatusCreated)
-	_ = json.NewEncoder(w).Encode(view)
+	return SiteView{Name: siteName, Enabled: false}, nil
 }
 
 func handlePreview(state *State, caddyServiceURL string, w http.ResponseWriter, r *http.Request) {

@@ -118,6 +118,8 @@ dialog h2 { margin: 0 0 20px; font-size: 1.3rem; }
 .dropzone.disabled { opacity: 0.5; pointer-events: none; }
 .dropzone .dz-name { font-weight: 600; word-break: break-all; }
 .upload-opt { display: flex; align-items: center; gap: 8px; margin: 10px 0 0; font-size: 0.85rem; color: #d1d5db; }
+.upload-opt[hidden] { display: none; }
+.upload-opt input[type="text"] { flex: 1; padding: 5px 8px; background: #111827; border: 1px solid #374151; border-radius: 6px; color: #f9fafb; font-size: 0.85rem; }
 .progress { margin-top: 10px; }
 .progress[hidden] { display: none; }
 .progress-track { height: 8px; border-radius: 4px; background: #374151; overflow: hidden; }
@@ -270,13 +272,15 @@ dialog.optimize-dialog { max-width: 640px; }
 
   <!-- Zip upload -->
   <div class="upload-section">
-    <h3>Upload site (zip)</h3>
-    <p class="upload-help">Replaces this site&rsquo;s files with the zip&rsquo;s contents (needs an index.html at the top level). The previous version is kept for one restore. Settings are not affected.</p>
+    <h3>Upload files</h3>
+    <p class="upload-help">A <strong>zip</strong> replaces this site&rsquo;s files (needs an index.html at the top level). <strong>Loose files</strong> (e.g. images) are added to the site and leave everything else alone. Either way the previous version is kept for one restore, and settings are not affected.</p>
     <div class="dropzone" id="editDrop" tabindex="0" role="button" aria-label="Choose or drop a zip file">
-      <span class="dz-prompt">Drop a <strong>.zip</strong> here, or click to choose a file</span>
+      <span class="dz-prompt">Drop a <strong>.zip</strong> or image/asset files here, or click to choose</span>
       <span class="dz-name" hidden></span>
-      <input type="file" id="editFile" accept=".zip,application/zip,application/x-zip-compressed" hidden />
+      <input type="file" id="editFile" multiple hidden />
     </div>
+    <div class="upload-opt" id="editDirRow" hidden>Add files to folder: <input type="text" id="editDir" value="assets/images" autocomplete="off" spellcheck="false" /></div>
+    <label class="upload-opt" id="editMergeRow" hidden><input type="checkbox" id="editMerge" /> Add to existing files instead of replacing the site</label>
     <label class="upload-opt"><input type="checkbox" id="editOptimize" /> Optimize images after upload</label>
     <div class="progress" id="editProgress" hidden>
       <div class="progress-track"><div class="progress-bar"></div></div>
@@ -336,12 +340,14 @@ dialog.optimize-dialog { max-width: 640px; }
     </select>
   </div>
   <div class="form-field">
-    <label>Upload a zip <span style="color:#6b7280;font-weight:400">(optional — replaces the template)</span></label>
+    <label>Upload a zip or files <span style="color:#6b7280;font-weight:400">(optional — a zip replaces the template)</span></label>
     <div class="dropzone" id="newDrop" tabindex="0" role="button" aria-label="Choose or drop a zip file">
-      <span class="dz-prompt">Drop a <strong>.zip</strong> here, or click to choose a file</span>
+      <span class="dz-prompt">Drop a <strong>.zip</strong> or image/asset files here, or click to choose</span>
       <span class="dz-name" hidden></span>
-      <input type="file" id="newFile" accept=".zip,application/zip,application/x-zip-compressed" hidden />
+      <input type="file" id="newFile" multiple hidden />
     </div>
+    <div class="upload-opt" id="newDirRow" hidden>Add files to folder: <input type="text" id="newDir" value="assets/images" autocomplete="off" spellcheck="false" /></div>
+    <label class="upload-opt" id="newMergeRow" hidden><input type="checkbox" id="newMerge" /> Add to existing files instead of replacing the site</label>
     <label class="upload-opt"><input type="checkbox" id="newOptimize" /> Optimize images after upload</label>
     <div class="progress" id="newProgress" hidden>
       <div class="progress-track"><div class="progress-bar"></div></div>
@@ -463,36 +469,51 @@ function formatBytes(n) {
   return `${(n / 1024 / 1024).toFixed(1)} MB`;
 }
 
-// Wires up a drop zone + file picker + progress bar. `prefix` is the id prefix
-// ('edit' or 'new'). Returns { file(), clear(), setBusy(b), progress(loaded,total), hideProgress() }.
+// Wires up a drop zone + file picker + options + progress bar. `prefix` is the
+// id prefix ('edit' or 'new'). The zone holds either exactly one .zip or one or
+// more loose files. Returns { files(), options(), clear(), setBusy(b), progress(), hideProgress() }.
 function setupUploadZone(prefix, onChange) {
   const zone = document.getElementById(prefix + 'Drop');
   const input = document.getElementById(prefix + 'File');
   const prompt = zone.querySelector('.dz-prompt');
   const nameEl = zone.querySelector('.dz-name');
   const optimize = document.getElementById(prefix + 'Optimize');
+  const merge = document.getElementById(prefix + 'Merge');
+  const mergeRow = document.getElementById(prefix + 'MergeRow');
+  const dir = document.getElementById(prefix + 'Dir');
+  const dirRow = document.getElementById(prefix + 'DirRow');
   const prog = document.getElementById(prefix + 'Progress');
   const bar = prog.querySelector('.progress-bar');
   const text = prog.querySelector('.progress-text');
-  let chosen = null;
+  const isZip = f => /\.zip$/i.test(f.name);
+  let chosen = [];
 
-  function set(f) {
-    if (f && !/\.zip$/i.test(f.name)) {
-      onChange && onChange(null, 'Please choose a .zip file.');
+  function set(list) {
+    list = list ? [...list] : [];
+    const zips = list.filter(isZip).length;
+    if (zips > 1 || (zips === 1 && list.length > 1)) {
+      onChange && onChange([], 'Drop either a single .zip or loose files, not both.');
       return;
     }
-    chosen = f || null;
-    zone.classList.toggle('has-file', !!chosen);
-    prompt.hidden = !!chosen;
-    nameEl.hidden = !chosen;
-    nameEl.textContent = chosen ? `${chosen.name} (${formatBytes(chosen.size)})` : '';
+    chosen = list;
+    const loose = chosen.length > 0 && zips === 0;
+    zone.classList.toggle('has-file', chosen.length > 0);
+    prompt.hidden = chosen.length > 0;
+    nameEl.hidden = chosen.length === 0;
+    const total = chosen.reduce((n, f) => n + f.size, 0);
+    nameEl.textContent = chosen.length === 1
+      ? `${chosen[0].name} (${formatBytes(chosen[0].size)})`
+      : (chosen.length ? `${chosen.length} files (${formatBytes(total)})` : '');
+    dirRow.hidden = !loose;           // loose files need a destination
+    mergeRow.hidden = chosen.length === 0 || loose; // loose files always merge
+    if (!chosen.length) merge.checked = false;
     onChange && onChange(chosen, '');
   }
   zone.addEventListener('click', () => input.click());
   zone.addEventListener('keydown', e => {
     if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); input.click(); }
   });
-  input.addEventListener('change', () => { set(input.files[0]); input.value = ''; });
+  input.addEventListener('change', () => { set(input.files); input.value = ''; });
   ['dragenter', 'dragover'].forEach(ev => zone.addEventListener(ev, e => {
     e.preventDefault(); zone.classList.add('dragover');
   }));
@@ -501,15 +522,21 @@ function setupUploadZone(prefix, onChange) {
     e.preventDefault();
     zone.classList.remove('dragover');
     const files = e.dataTransfer && e.dataTransfer.files;
-    if (files && files.length > 1) { onChange && onChange(null, 'Drop a single zip file.'); return; }
-    if (files && files.length) set(files[0]);
+    if (files && files.length) set(files);
   });
 
   return {
-    file: () => chosen,
-    optimize: () => optimize.checked,
-    clear() { set(null); optimize.checked = false; this.hideProgress(); },
-    setBusy(b) { zone.classList.toggle('disabled', b); optimize.disabled = b; },
+    files: () => chosen,
+    options: () => ({
+      optimize: optimize.checked,
+      merge: merge.checked,
+      dir: dir.value.trim(),
+    }),
+    clear() { set([]); optimize.checked = false; this.hideProgress(); },
+    setBusy(b) {
+      zone.classList.toggle('disabled', b);
+      optimize.disabled = b; merge.disabled = b; dir.disabled = b;
+    },
     progress(loaded, total) {
       prog.hidden = false;
       bar.classList.remove('indeterminate');
@@ -527,14 +554,21 @@ function setupUploadZone(prefix, onChange) {
   };
 }
 
-// POSTs a zip to /api/sites/{name}/upload with progress callbacks.
-// Resolves with the parsed JSON result; rejects with Error(server message).
-function uploadSiteZip(siteName, file, optimize, onProgress) {
+// POSTs a zip, or loose files, to /api/sites/{name}/upload with progress
+// callbacks. Resolves with the parsed JSON result; rejects with Error(server message).
+function uploadSiteFiles(siteName, files, opts, onProgress) {
+  const total = files.reduce((n, f) => n + f.size, 0) || 1;
+  const loose = !/\.zip$/i.test(files[0].name);
+  const q = new URLSearchParams();
+  if (opts.optimize) q.set('optimize', '1');
+  if (opts.merge || loose) q.set('mode', 'merge');
+  if (loose) q.set('dir', opts.dir);
+  const qs = q.toString();
   return new Promise((resolve, reject) => {
     const xhr = new XMLHttpRequest();
-    xhr.open('POST', `/api/sites/${encodeURIComponent(siteName)}/upload${optimize ? '?optimize=1' : ''}`);
+    xhr.open('POST', `/api/sites/${encodeURIComponent(siteName)}/upload${qs ? '?' + qs : ''}`);
     xhr.upload.onprogress = e => { if (e.lengthComputable) onProgress(e.loaded, e.total); };
-    xhr.upload.onload = () => onProgress(file.size, file.size);
+    xhr.upload.onload = () => onProgress(total, total);
     xhr.onerror = () => reject(new Error('Network error during upload.'));
     xhr.onabort = () => reject(new Error('Upload cancelled.'));
     xhr.onload = () => {
@@ -544,7 +578,7 @@ function uploadSiteZip(siteName, file, optimize, onProgress) {
       reject(new Error(data.error || (xhr.status === 413 ? 'Upload is too large.' : `Upload failed (HTTP ${xhr.status}).`)));
     };
     const form = new FormData();
-    form.append('file', file);
+    files.forEach(f => form.append('file', f, f.name));
     xhr.send(form);
   });
 }
@@ -785,10 +819,10 @@ const editUploadError = document.getElementById('editUploadError');
 const editUploadStatus = document.getElementById('editUploadStatus');
 let uploadInFlight = false;
 
-const editZone = setupUploadZone('edit', (file, err) => {
+const editZone = setupUploadZone('edit', (files, err) => {
   editUploadError.textContent = err;
   editUploadStatus.textContent = '';
-  editUploadBtn.disabled = !file || uploadInFlight;
+  editUploadBtn.disabled = !files.length || uploadInFlight;
 });
 
 function refreshRestoreButton() {
@@ -799,7 +833,7 @@ function refreshRestoreButton() {
 function setUploadBusy(b) {
   uploadInFlight = b;
   editZone.setBusy(b);
-  editUploadBtn.disabled = b || !editZone.file();
+  editUploadBtn.disabled = b || !editZone.files().length;
   editRestoreBtn.disabled = b;
   editSave.disabled = b;
   editCancel.disabled = b;
@@ -807,15 +841,15 @@ function setUploadBusy(b) {
 }
 
 editUploadBtn.addEventListener('click', async () => {
-  const file = editZone.file();
-  if (!editingSite || !file || uploadInFlight) return;
+  const files = editZone.files();
+  if (!editingSite || !files.length || uploadInFlight) return;
   const siteName = editingSite;
   editUploadError.textContent = '';
   editUploadStatus.textContent = '';
   setUploadBusy(true);
-  editZone.progress(0, file.size || 1);
+  editZone.progress(0, 1);
   try {
-    const result = await uploadSiteZip(siteName, file, editZone.optimize(), (l, t) => editZone.progress(l, t));
+    const result = await uploadSiteFiles(siteName, files, editZone.options(), (l, t) => editZone.progress(l, t));
     editZone.clear();
     editUploadStatus.textContent = describeUpload(result);
     showToast(`${siteName} updated.`);
@@ -1033,7 +1067,7 @@ async function initDomains() {
 }
 
 // ── New Site Modal ─────────────────────────────────────────────────────────
-const newZone = setupUploadZone('new', (file, err) => {
+const newZone = setupUploadZone('new', (files, err) => {
   if (err) modalError.textContent = err;
 });
 
@@ -1103,8 +1137,8 @@ submitCreate.addEventListener('click', async () => {
 
   submitCreate.disabled = true;
   createInFlight = true;
-  const zipFile = newZone.file();
-  const zipOptimize = newZone.optimize();
+  const uploadFiles = newZone.files();
+  const uploadOpts = newZone.options();
   cancelCreate.disabled = true;
   newZone.setBusy(true);
   try {
@@ -1117,11 +1151,11 @@ submitCreate.addEventListener('click', async () => {
     if (res.status === 201) {
       const created = await res.json().catch(() => ({}));
       const siteName = created.name || computeSiteName();
-      if (zipFile) {
+      if (uploadFiles.length) {
         // Site now exists; deploy the zip over the template.
         try {
-          newZone.progress(0, zipFile.size || 1);
-          const result = await uploadSiteZip(siteName, zipFile, zipOptimize, (l, t) => newZone.progress(l, t));
+          newZone.progress(0, 1);
+          const result = await uploadSiteFiles(siteName, uploadFiles, uploadOpts, (l, t) => newZone.progress(l, t));
           showToast(`${siteName} created. ${describeUpload(result)}`);
         } catch (uerr) {
           // The site is created, so don't leave the modal in a state where
@@ -1130,7 +1164,7 @@ submitCreate.addEventListener('click', async () => {
           dialog.close();
           await fetchSites();
           openEditModal(siteName);
-          editUploadError.textContent = `Site created from the template, but the zip upload failed: ${uerr.message}`;
+          editUploadError.textContent = `Site created from the template, but the upload failed: ${uerr.message}`;
           return;
         }
       }
