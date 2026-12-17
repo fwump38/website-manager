@@ -592,3 +592,105 @@ func TestUploadBadMode(t *testing.T) {
 		t.Fatalf("status %d", rec.Code)
 	}
 }
+
+// ── auto mode: the zip's contents decide ───────────────────────────────────
+
+func uploadMode(t *testing.T, env *uploadEnv, site, query string, z []byte) uploadResponse {
+	t.Helper()
+	rec := env.uploadParts(t, site, query, map[string][]byte{"s.zip": z})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status %d: %s", rec.Code, rec.Body)
+	}
+	var resp uploadResponse
+	_ = json.Unmarshal(rec.Body.Bytes(), &resp)
+	return resp
+}
+
+func TestAutoModeIsOrderIndependent(t *testing.T) {
+	content := buildZip(t, zentry{name: "index.html", body: "page"}, zentry{name: "assets/css/site.css", body: "css"})
+	images := buildZip(t, zentry{name: "assets/images/hero-800.webp", body: "img"}, zentry{name: "assets/images/hero-1200.webp", body: "IMG"})
+
+	for _, order := range [][]string{{"content", "images"}, {"images", "content"}} {
+		t.Run(strings.Join(order, "-then-"), func(t *testing.T) {
+			env := newUploadEnv(t, "example.com")
+			for _, which := range order {
+				z := content
+				want := outcomeKeptImages
+				if which == "images" {
+					z, want = images, outcomeMerged
+				}
+				if got := uploadMode(t, env, "example.com", "", z).Mode; got != want {
+					t.Fatalf("%s zip: mode = %q, want %q", which, got, want)
+				}
+			}
+			dir := filepath.Join(env.sitesDir, "example.com")
+			if got := readFile(t, filepath.Join(dir, "index.html")); got != "page" {
+				t.Fatalf("index.html = %q", got)
+			}
+			if got := readFile(t, filepath.Join(dir, "assets/images/hero-1200.webp")); got != "IMG" {
+				t.Fatalf("image lost: %q", got)
+			}
+			readFile(t, filepath.Join(dir, "assets/css/site.css"))
+		})
+	}
+}
+
+func TestAutoModeFullZipReplacesEverything(t *testing.T) {
+	env := newUploadEnv(t, "example.com")
+	siteDir := filepath.Join(env.sitesDir, "example.com")
+	_ = os.MkdirAll(filepath.Join(siteDir, "assets/images"), 0o755)
+	_ = os.WriteFile(filepath.Join(siteDir, "assets/images/old.webp"), []byte("old"), 0o644)
+	_ = os.WriteFile(filepath.Join(siteDir, "stale.html"), []byte("stale"), 0o644)
+
+	full := buildZip(t, zentry{name: "index.html", body: "new"}, zentry{name: "assets/images/new.webp", body: "n"})
+	if got := uploadMode(t, env, "example.com", "", full).Mode; got != outcomeReplaced {
+		t.Fatalf("mode = %q", got)
+	}
+	for _, gone := range []string{"stale.html", "assets/images/old.webp"} {
+		if _, err := os.Stat(filepath.Join(siteDir, gone)); err == nil {
+			t.Fatalf("%s should be gone after a full replace", gone)
+		}
+	}
+	readFile(t, filepath.Join(siteDir, "assets/images/new.webp"))
+}
+
+func TestAutoModeContentKeepsImagesButDropsStalePages(t *testing.T) {
+	env := newUploadEnv(t, "example.com")
+	siteDir := filepath.Join(env.sitesDir, "example.com")
+	_ = os.MkdirAll(filepath.Join(siteDir, "assets/images"), 0o755)
+	_ = os.WriteFile(filepath.Join(siteDir, "assets/images/keep.webp"), []byte("keep"), 0o644)
+	_ = os.WriteFile(filepath.Join(siteDir, "stale.html"), []byte("stale"), 0o644)
+
+	uploadMode(t, env, "example.com", "", buildZip(t, zentry{name: "site/index.html", body: "new"}))
+	readFile(t, filepath.Join(siteDir, "assets/images/keep.webp"))
+	if _, err := os.Stat(filepath.Join(siteDir, "stale.html")); err == nil {
+		t.Fatal("stale page should be removed by a content replace")
+	}
+}
+
+func TestAutoModeRejectsAmbiguousZip(t *testing.T) {
+	env := newUploadEnv(t, "example.com")
+	z := buildZip(t, zentry{name: "assets/css/site.css", body: "x"})
+	rec := env.uploadParts(t, "example.com", "", map[string][]byte{"s.zip": z})
+	if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "Add to existing files") {
+		t.Fatalf("status %d: %s", rec.Code, rec.Body)
+	}
+	if got := readFile(t, filepath.Join(env.sitesDir, "example.com", "index.html")); got != "old" {
+		t.Fatal("site was modified")
+	}
+	// ...but an explicit merge is allowed.
+	if got := uploadMode(t, env, "example.com", "?mode=merge", z).Mode; got != outcomeMerged {
+		t.Fatalf("mode = %q", got)
+	}
+}
+
+func TestExplicitReplaceIsStrict(t *testing.T) {
+	env := newUploadEnv(t, "example.com")
+	siteDir := filepath.Join(env.sitesDir, "example.com")
+	_ = os.MkdirAll(filepath.Join(siteDir, "assets/images"), 0o755)
+	_ = os.WriteFile(filepath.Join(siteDir, "assets/images/a.webp"), []byte("a"), 0o644)
+	uploadMode(t, env, "example.com", "?mode=replace", buildZip(t, zentry{name: "index.html", body: "x"}))
+	if _, err := os.Stat(filepath.Join(siteDir, "assets/images/a.webp")); err == nil {
+		t.Fatal("explicit replace must wipe images too")
+	}
+}

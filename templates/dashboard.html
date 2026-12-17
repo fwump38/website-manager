@@ -119,6 +119,7 @@ dialog h2 { margin: 0 0 20px; font-size: 1.3rem; }
 .dropzone .dz-name { font-weight: 600; word-break: break-all; }
 .upload-opt { display: flex; align-items: center; gap: 8px; margin: 10px 0 0; font-size: 0.85rem; color: #d1d5db; }
 .upload-opt[hidden] { display: none; }
+.upload-opt select { flex: 1; padding: 5px 8px; background: #111827; border: 1px solid #374151; border-radius: 6px; color: #f9fafb; font-size: 0.85rem; }
 .upload-opt input[type="text"] { flex: 1; padding: 5px 8px; background: #111827; border: 1px solid #374151; border-radius: 6px; color: #f9fafb; font-size: 0.85rem; }
 .progress { margin-top: 10px; }
 .progress[hidden] { display: none; }
@@ -273,14 +274,19 @@ dialog.optimize-dialog { max-width: 640px; }
   <!-- Zip upload -->
   <div class="upload-section">
     <h3>Upload files</h3>
-    <p class="upload-help">A <strong>zip</strong> replaces this site&rsquo;s files (needs an index.html at the top level). <strong>Loose files</strong> (e.g. images) are added to the site and leave everything else alone. Either way the previous version is kept for one restore, and settings are not affected.</p>
+    <p class="upload-help">Drop a <strong>zip</strong> and it is handled by what it contains: a full site replaces everything; pages without images replace the pages but keep the existing images; an images-only zip is added to the site. <strong>Loose files</strong> (e.g. images) are added too. The previous version is kept for one restore, and settings are not affected.</p>
     <div class="dropzone" id="editDrop" tabindex="0" role="button" aria-label="Choose or drop a zip file">
       <span class="dz-prompt">Drop a <strong>.zip</strong> or image/asset files here, or click to choose</span>
       <span class="dz-name" hidden></span>
       <input type="file" id="editFile" multiple hidden />
     </div>
     <div class="upload-opt" id="editDirRow" hidden>Add files to folder: <input type="text" id="editDir" value="assets/images" autocomplete="off" spellcheck="false" /></div>
-    <label class="upload-opt" id="editMergeRow" hidden><input type="checkbox" id="editMerge" /> Add to existing files instead of replacing the site</label>
+    <label class="upload-opt" id="editMergeRow" hidden>Zip handling:
+      <select id="editMerge">
+        <option value="auto">Auto (decide from contents)</option>
+        <option value="replace">Replace everything</option>
+        <option value="merge">Add to existing files</option>
+      </select></label>
     <label class="upload-opt"><input type="checkbox" id="editOptimize" /> Optimize images after upload</label>
     <div class="progress" id="editProgress" hidden>
       <div class="progress-track"><div class="progress-bar"></div></div>
@@ -347,7 +353,12 @@ dialog.optimize-dialog { max-width: 640px; }
       <input type="file" id="newFile" multiple hidden />
     </div>
     <div class="upload-opt" id="newDirRow" hidden>Add files to folder: <input type="text" id="newDir" value="assets/images" autocomplete="off" spellcheck="false" /></div>
-    <label class="upload-opt" id="newMergeRow" hidden><input type="checkbox" id="newMerge" /> Add to existing files instead of replacing the site</label>
+    <label class="upload-opt" id="newMergeRow" hidden>Zip handling:
+      <select id="newMerge">
+        <option value="auto">Auto (decide from contents)</option>
+        <option value="replace">Replace everything</option>
+        <option value="merge">Add to existing files</option>
+      </select></label>
     <label class="upload-opt"><input type="checkbox" id="newOptimize" /> Optimize images after upload</label>
     <div class="progress" id="newProgress" hidden>
       <div class="progress-track"><div class="progress-bar"></div></div>
@@ -506,7 +517,7 @@ function setupUploadZone(prefix, onChange) {
       : (chosen.length ? `${chosen.length} files (${formatBytes(total)})` : '');
     dirRow.hidden = !loose;           // loose files need a destination
     mergeRow.hidden = chosen.length === 0 || loose; // loose files always merge
-    if (!chosen.length) merge.checked = false;
+    if (!chosen.length) merge.value = 'auto';
     onChange && onChange(chosen, '');
   }
   zone.addEventListener('click', () => input.click());
@@ -529,7 +540,7 @@ function setupUploadZone(prefix, onChange) {
     files: () => chosen,
     options: () => ({
       optimize: optimize.checked,
-      merge: merge.checked,
+      mode: merge.value,
       dir: dir.value.trim(),
     }),
     clear() { set([]); optimize.checked = false; this.hideProgress(); },
@@ -561,7 +572,8 @@ function uploadSiteFiles(siteName, files, opts, onProgress) {
   const loose = !/\.zip$/i.test(files[0].name);
   const q = new URLSearchParams();
   if (opts.optimize) q.set('optimize', '1');
-  if (opts.merge || loose) q.set('mode', 'merge');
+  if (loose) q.set('mode', 'merge');
+  else if (opts.mode && opts.mode !== 'auto') q.set('mode', opts.mode);
   if (loose) q.set('dir', opts.dir);
   const qs = q.toString();
   return new Promise((resolve, reject) => {
@@ -584,7 +596,7 @@ function uploadSiteFiles(siteName, files, opts, onProgress) {
 }
 
 function describeUpload(r) {
-  let msg = `Uploaded ${r.files} file${r.files === 1 ? '' : 's'} (${formatBytes(r.bytes)})`;
+  let msg = `Uploaded ${r.files} file${r.files === 1 ? '' : 's'} (${formatBytes(r.bytes)}) — ${r.mode || 'done'}`;
   if (r.stripped_folder) msg += `, stripped “${r.stripped_folder}/” wrapper`;
   if (r.optimize) msg += `; optimized ${r.optimize.optimized} image${r.optimize.optimized === 1 ? '' : 's'}`;
   if (r.optimize_error) msg += `; image optimization failed: ${r.optimize_error}`;

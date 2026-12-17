@@ -122,15 +122,35 @@ type extractOpts struct {
 
 var replaceOpts = extractOpts{RequireIndex: true}
 
-// extractZip safely extracts zr into dest (which must already exist and be
-// empty). It enforces lim, rejects symlinks and path traversal, strips a single
-// wrapping top-level folder, ignores OS metadata and a root-level site.json,
-// and requires index.html at the root.
-func extractZip(zr *zip.Reader, dest string, lim zipLimits, opts extractOpts) (*extractStats, error) {
+// zipKind classifies an archive by what it contains.
+type zipKind int
+
+const (
+	kindOther   zipKind = iota // no index.html and not just images
+	kindFull                   // index.html plus files under assets/images/
+	kindContent                // index.html, nothing under assets/images/
+	kindImages                 // only files under assets/images/
+)
+
+// imagesPrefix is the folder the plugin/optimizer use for images.
+const imagesPrefix = "assets/images/"
+
+// zipPlan is the validated, normalised view of an archive.
+type zipPlan struct {
+	items    []zipItem
+	stripped string
+	hasIndex bool
+	kind     zipKind
+}
+
+// planZip validates every entry (before anything is written), enforces the
+// entry-count and per-file limits, rejects symlinks and path traversal, strips
+// a single wrapping top-level folder, drops OS metadata and a root-level
+// site.json, and classifies the archive.
+func planZip(zr *zip.Reader, lim zipLimits, noStrip bool) (*zipPlan, error) {
 	if len(zr.File) > lim.MaxEntries {
 		return nil, tooLarge("zip has too many entries (%d, limit %d)", len(zr.File), lim.MaxEntries)
 	}
-
 	// Pass 1: validate every entry before writing anything.
 	var items []zipItem
 	for _, f := range zr.File {
@@ -156,7 +176,7 @@ func extractZip(zr *zip.Reader, dest string, lim zipLimits, opts extractOpts) (*
 	}
 
 	// Strip a single top-level wrapper folder (e.g. "mysite/index.html").
-	stats := &extractStats{}
+	plan := &zipPlan{}
 	tops := map[string]bool{}
 	rootFile := false
 	for _, it := range items {
@@ -166,12 +186,26 @@ func extractZip(zr *zip.Reader, dest string, lim zipLimits, opts extractOpts) (*
 			rootFile = true
 		}
 	}
-	if !opts.NoStrip && len(tops) == 1 && !rootFile {
-		var wrapper string
+	wrapper := ""
+	if !noStrip && len(tops) == 1 && !rootFile {
 		for t := range tops {
 			wrapper = t
 		}
-		stats.Stripped = wrapper
+		// Only treat the folder as a wrapper if the site's index.html is directly
+		// inside it. Otherwise it is real structure (e.g. a zip holding just
+		// "assets/images/...").
+		wrapped := false
+		for _, it := range items {
+			if it.rel == wrapper+"/index.html" && !it.isDir {
+				wrapped = true
+			}
+		}
+		if !wrapped {
+			wrapper = ""
+		}
+	}
+	if wrapper != "" {
+		plan.stripped = wrapper
 		stripped := items[:0:0]
 		for _, it := range items {
 			rel := strings.TrimPrefix(it.rel, wrapper)
@@ -195,16 +229,46 @@ func extractZip(zr *zip.Reader, dest string, lim zipLimits, opts extractOpts) (*
 	}
 	items = kept
 
-	hasIndex := false
+	files, underImages := 0, 0
 	for _, it := range items {
-		if it.rel == "index.html" && !it.isDir {
-			hasIndex = true
-			break
+		if it.isDir {
+			continue
+		}
+		files++
+		if it.rel == "index.html" {
+			plan.hasIndex = true
+		}
+		if strings.HasPrefix(it.rel, imagesPrefix) {
+			underImages++
 		}
 	}
-	if opts.RequireIndex && !hasIndex {
+	switch {
+	case plan.hasIndex && underImages > 0:
+		plan.kind = kindFull
+	case plan.hasIndex:
+		plan.kind = kindContent
+	case files > 0 && underImages == files:
+		plan.kind = kindImages
+	default:
+		plan.kind = kindOther
+	}
+	plan.items = items
+	return plan, nil
+}
+
+// extractZip safely extracts zr into dest (which must already exist). See
+// planZip for the validation it performs; with opts.RequireIndex it also
+// demands index.html at the root.
+func extractZip(zr *zip.Reader, dest string, lim zipLimits, opts extractOpts) (*extractStats, error) {
+	plan, err := planZip(zr, lim, opts.NoStrip)
+	if err != nil {
+		return nil, err
+	}
+	if opts.RequireIndex && !plan.hasIndex {
 		return nil, badZip("the zip must contain index.html at its top level")
 	}
+	items := plan.items
+	stats := &extractStats{Stripped: plan.stripped}
 
 	// Pass 2: extract, counting real bytes rather than trusting headers.
 	for _, it := range items {
@@ -499,12 +563,13 @@ func receiveUpload(w http.ResponseWriter, r *http.Request, sitesDir, looseDir st
 // uploadResponse is the JSON body of a successful upload.
 type uploadResponse struct {
 	extractStats
+	Mode          string          `json:"mode"`
 	Optimize      *OptimizeResult `json:"optimize,omitempty"`
 	OptimizeError string          `json:"optimize_error,omitempty"`
 }
 
 // handleUploadSite replaces a site's contents with an uploaded zip.
-// POST /api/sites/{host}/upload[?mode=merge&optimize=1&dir=assets/images]
+// POST /api/sites/{host}/upload[?mode=auto|replace|merge&optimize=1&dir=assets/images]
 // (multipart, one or more "file" parts: a single .zip, or loose files).
 func handleUploadSite(state *State, sitesDir string, fileUID, fileGID int, reconcileCh chan<- struct{}, logger *log.Logger, w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
@@ -523,9 +588,9 @@ func handleUploadSite(state *State, sitesDir string, fileUID, fileGID int, recon
 	lim := defaultZipLimits
 	q := r.URL.Query()
 
-	merge := q.Get("mode") == "merge"
-	if m := q.Get("mode"); m != "" && m != "merge" && m != "replace" {
-		jsonError(w, `mode must be "replace" or "merge"`, http.StatusBadRequest)
+	mode := q.Get("mode")
+	if mode != "" && mode != "auto" && mode != "merge" && mode != "replace" {
+		jsonError(w, `mode must be "auto", "replace" or "merge"`, http.StatusBadRequest)
 		return
 	}
 	looseDir := defaultLooseDir
@@ -547,13 +612,9 @@ func handleUploadSite(state *State, sitesDir string, fileUID, fileGID int, recon
 		return
 	}
 	defer os.Remove(zipPath)
-	if loose && !merge {
-		// Loose files have no index.html of their own; they can only be added.
-		merge = true
-	}
 
 	optimize := q.Get("optimize") == "1" || q.Get("optimize") == "true"
-	resp, err := installZip(sitesDir, site, zipPath, installOpts{Merge: merge, Loose: loose, Optimize: optimize}, fileUID, fileGID, lim, logger)
+	resp, err := installZip(sitesDir, site, zipPath, installOpts{Mode: mode, Loose: loose, Optimize: optimize}, fileUID, fileGID, lim, logger)
 	if err != nil {
 		writeUploadError(logger, w, "upload", err)
 		return
@@ -591,9 +652,39 @@ func handleRestoreSite(state *State, sitesDir string, fileUID, fileGID int, reco
 
 // installOpts selects how installZip applies an archive.
 type installOpts struct {
-	Merge    bool // lay files over the live site instead of replacing it
+	// Mode is "" or "auto" (decide from the zip's contents), "replace"
+	// (everything is swapped; index.html required) or "merge" (lay files over
+	// the live site).
+	Mode     string
 	Loose    bool // archive was built from loose files; don't strip a wrapper
 	Optimize bool // run image optimization afterwards
+}
+
+// Outcomes reported in uploadResponse.Mode.
+const (
+	outcomeReplaced   = "replaced"
+	outcomeKeptImages = "replaced, kept existing images"
+	outcomeMerged     = "merged"
+)
+
+// resolveMode turns a requested mode into what will actually happen.
+func resolveMode(requested string, plan *zipPlan, loose bool) (string, error) {
+	switch {
+	case loose, requested == "merge":
+		return outcomeMerged, nil
+	case requested == "replace":
+		return outcomeReplaced, nil
+	}
+	// auto
+	switch plan.kind {
+	case kindFull:
+		return outcomeReplaced, nil
+	case kindContent:
+		return outcomeKeptImages, nil
+	case kindImages:
+		return outcomeMerged, nil
+	}
+	return "", badZip("the zip has no index.html at its top level and isn't only images (assets/images/…). To add files to the existing site, choose \"Add to existing files\".")
 }
 
 // installZip extracts the zip at zipPath into a staging directory, then swaps
@@ -603,12 +694,20 @@ type installOpts struct {
 // must contain index.html. The caller triggers reconcile. Errors are safe to
 // show to clients when they are *uploadError.
 func installZip(sitesDir, site, zipPath string, opt installOpts, uid, gid int, lim zipLimits, logger *log.Logger) (*uploadResponse, error) {
-	merge, optimize := opt.Merge, opt.Optimize
 	zr, err := zip.OpenReader(zipPath)
 	if err != nil {
 		return nil, badZip("file is not a valid zip archive")
 	}
 	defer zr.Close()
+
+	plan, err := planZip(&zr.Reader, lim, opt.Loose)
+	if err != nil {
+		return nil, err
+	}
+	outcome, err := resolveMode(opt.Mode, plan, opt.Loose)
+	if err != nil {
+		return nil, err
+	}
 
 	siteSwapMu.Lock()
 	defer siteSwapMu.Unlock()
@@ -619,12 +718,29 @@ func installZip(sitesDir, site, zipPath string, opt installOpts, uid, gid int, l
 	}
 	defer os.RemoveAll(staged) // no-op once renamed into place
 
-	opts := replaceOpts
-	if merge {
+	var opts extractOpts
+	switch outcome {
+	case outcomeMerged:
 		if err := copySiteTree(filepath.Join(sitesDir, site), staged); err != nil {
 			return nil, fmt.Errorf("copying current site: %w", err)
 		}
 		opts = extractOpts{Overwrite: true}
+	case outcomeKeptImages:
+		// New content, but the images already on the site stay unless the zip
+		// brings its own (it can't: kindContent has none).
+		oldImages := filepath.Join(sitesDir, site, filepath.FromSlash(strings.TrimSuffix(imagesPrefix, "/")))
+		if fi, serr := os.Stat(oldImages); serr == nil && fi.IsDir() {
+			newImages := filepath.Join(staged, filepath.FromSlash(strings.TrimSuffix(imagesPrefix, "/")))
+			if err := os.MkdirAll(newImages, 0o755); err != nil {
+				return nil, err
+			}
+			if err := copySiteTree(oldImages, newImages); err != nil {
+				return nil, fmt.Errorf("keeping existing images: %w", err)
+			}
+		}
+		opts = extractOpts{Overwrite: true, RequireIndex: true}
+	default:
+		opts = replaceOpts
 	}
 	opts.NoStrip = opt.Loose
 	stats, err := extractZip(&zr.Reader, staged, lim, opts)
@@ -634,10 +750,10 @@ func installZip(sitesDir, site, zipPath string, opt installOpts, uid, gid int, l
 	if err := swapSiteContents(sitesDir, site, staged, uid, gid); err != nil {
 		return nil, err
 	}
-	logger.Printf("upload: %s %s with %d files (%d bytes)", site, map[bool]string{true: "merged", false: "replaced"}[merge], stats.Files, stats.Bytes)
+	logger.Printf("upload: %s %s with %d files (%d bytes)", site, outcome, stats.Files, stats.Bytes)
 
-	resp := &uploadResponse{extractStats: *stats}
-	if optimize {
+	resp := &uploadResponse{extractStats: *stats, Mode: outcome}
+	if opt.Optimize {
 		res, oerr := optimizeSiteImages(sitesDir, site, uid, gid)
 		if oerr != nil {
 			logger.Printf("upload: optimize images for %q failed: %v", site, oerr)

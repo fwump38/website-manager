@@ -73,7 +73,13 @@ File ownership is set using the configured `PUID`/`PGID` values (default `99`/`1
 
 Instead of editing files on disk, you can drag a zip or loose files onto the dashboard (the site's **Edit** panel, or the **Create New Site** dialog), or call `POST /api/sites/:name/upload` (multipart, field `file`).
 
-- **A zip replaces** the site's files (not a merge). `index.html` must be at the top level; a single wrapping folder (e.g. `mysite/index.html`) is stripped automatically. Tick *Add to existing files* (or pass `?mode=merge`) to lay the zip over the current site instead, which is how you add an images zip to a site whose HTML is already deployed.
+- **Zips are handled by their contents** (`?mode=auto`, the default). `index.html` must be at the top level; a single wrapping folder that holds it (e.g. `mysite/index.html`) is stripped automatically.
+  - `index.html` + files under `assets/images/`: a full site, **replaces everything**.
+  - `index.html` and no images: **replaces the pages but keeps the existing `assets/images/`**.
+  - only `assets/images/…`: **added** to the site.
+  - anything else without an `index.html` is rejected; use `?mode=merge` to add such files deliberately.
+
+  This makes a "pages" zip and an "images" zip safe to upload in either order. `?mode=replace` replaces strictly (images too), and `?mode=merge` always lays the zip over the current site.
 - **Loose files** (e.g. images) are always added to the site, into `assets/images/` by default (`?dir=` overrides; an empty `dir` means the site root). Nothing else is touched.
 - `?optimize=1` runs image optimization afterwards.
 - `site.json` is always preserved, so the enabled flag, DNS state and aliases are unaffected. A `site.json` inside an upload is ignored.
@@ -176,7 +182,7 @@ The dashboard is backed by a small REST API:
 | `GET` | `/api/sites` | List all discovered sites and their state. |
 | `POST` | `/api/sites` | Create a new site from a template. Body: `{"subdomain":"blog","domain":"example.com","template":"static-html"}` |
 | `PATCH` | `/api/sites/:name` | Update a site's settings (enabled state, contact form config, alias serving). Body: `{"enabled":true,"contact_enabled":true,"contact_to":"you@example.com","serve_at_www":false,"serve_at_apex":false}` |
-| `POST` | `/api/sites/:name/upload` | Replace a site's files with an uploaded zip, or add loose files / merge a zip (`?mode=merge`, `?dir=`, `?optimize=1`). See [Deploying a site from a zip](#deploying-a-site-from-a-zip). |
+| `POST` | `/api/sites/:name/upload` | Replace a site's files with an uploaded zip, or add an images zip / loose files (`?mode=auto|replace|merge`, `?dir=`, `?optimize=1`). See [Deploying a site from a zip](#deploying-a-site-from-a-zip). |
 | `POST` | `/api/sites/:name/restore` | Swap the previous version back in. |
 | `DELETE` | `/api/sites/:name` | Delete a site and permanently remove its folder. If the site is currently enabled it is disabled first. |
 | `GET` | `/api/domains` | List domains available from the configured zone map. |
